@@ -6,6 +6,8 @@ import { query } from "../db/client.js";
 import { compileFilter } from "../segments/compile.js";
 import { ValidationError } from "../segments/validate.js";
 import { getOverview } from "../analytics/overview.js";
+import { upsertDraft } from "../campaigns/launch.js";
+import { listCoupons } from "../coupons/store.js";
 import type { Filter } from "../segments/dsl.js";
 
 const filterSchema = {
@@ -106,10 +108,29 @@ export const chatToolDefs: OpenAI.Chat.Completions.ChatCompletionTool[] = [
           message: {
             type: "string",
             description:
-              "Ready-to-send copy that sounds like a real person wrote it — warm, specific, never a template. SINGLE person (audience of one): write it bespoke — greet them, nod to their actual recent purchase or favourite category, and add ONE genuine local touch from their own city/country (a place, team, dish, or the local season — you know these worldwide). GROUP: write one message that localises per recipient with tokens {{name}}, {{city}}, {{country}}, filled at send time; anchor it to a shared, universal hook (the weekend, month-end, a season you can phrase locally) rather than any one person's history. Either way: one clear offer, plain language, no corporate buzzwords, and only quote a number if it genuinely helps.",
+              "Ready-to-send copy that sounds like a real person wrote it — warm, specific, never a template. SINGLE person (audience of one): write it bespoke — greet them, nod to their actual recent purchase or favourite category, and add ONE genuine local touch from their own city/country (a place, team, dish, or the local season — you know these worldwide). GROUP: write one message that localises per recipient with tokens {{name}}, {{city}}, {{country}}, filled at send time; anchor it to a shared, universal hook (the weekend, month-end, a season you can phrase locally) rather than any one person's history. NEVER name the segment or region in the copy — customers don't think of themselves as 'West India shoppers' or 'top spenders'; write 'right here in {{city}}', not 'the best of West India'. The {{city}} token is how the message feels local for EVERY audience, not just ones whose region you know landmarks for. Either way: one clear offer, plain language, no corporate buzzwords, and only quote a number if it genuinely helps.",
           },
         },
         required: ["segment_name", "channel", "channel_reason", "message"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "pick_coupon",
+      description:
+        "Show the marketer an interactive coupon picker card in the chat. The card lists the existing coupon codes to choose from and lets them add a brand-new code on the spot. Use this BEFORE proposing a discount campaign when (a) it's unclear which code fits, (b) the marketer should decide the discount depth, or (c) no suitable coupon exists yet. The marketer's choice arrives as their NEXT message (e.g. 'Use coupon COMEBACK15') — after calling this, ask them to pick and STOP; do not guess a code or propose the campaign until they answer.",
+      parameters: {
+        type: "object",
+        properties: {
+          reason: {
+            type: "string",
+            description:
+              "One short line shown on the card explaining what the coupon is for, e.g. 'For the win-back campaign to 3,214 dormant customers'.",
+          },
+        },
+        required: ["reason"],
       },
     },
   },
@@ -133,38 +154,43 @@ export async function execFindCustomers(
   // them to the model — given a list, it tends to re-type every name into the
   // chat, duplicating the card. Instead the model gets aggregate stats and
   // writes a short takeaway.
-  const sample = await query(
-    `select c.id, c.name, c.city, c.state, c.country, c.total_spent::float,
-            c.last_order_date,
-            (select count(*) from orders o where o.customer_id=c.id)::int order_count
-     from customers c where ${where} order by c.total_spent desc limit 10`,
-    params,
-  );
-  const stats = await query<{
-    n: number; avg_spent: number; max_spent: number; avg_days_dormant: number | null; never_ordered: number;
-  }>(
-    `select count(*)::int n,
-            coalesce(round(avg(c.total_spent)),0)::int avg_spent,
-            coalesce(round(max(c.total_spent)),0)::int max_spent,
-            -- average dormancy among those who HAVE ordered, so never-ordered
-            -- customers don't blow the number up to six digits
-            round(avg(extract(epoch from (now()-c.last_order_date))/86400)
-                  filter (where c.last_order_date is not null))::int avg_days_dormant,
-            count(*) filter (where c.last_order_date is null)::int never_ordered
-     from customers c where ${where}`,
-    params,
-  );
-  const topCities = await query<{ city: string; n: number }>(
-    `select c.city, count(*)::int n from customers c where ${where}
-     group by c.city order by n desc limit 3`,
-    params,
-  );
-  // Remember this audience so a follow-up propose_campaign reuses it exactly.
-  if (sessionId)
-    await query("update chat_sessions set last_filter=$2 where id=$1", [
-      sessionId,
-      JSON.stringify(args.filter),
-    ]);
+  // The three reads (and the session-filter write) are independent — run them
+  // in parallel so the agent's tool round-trip isn't 4 sequential DB hops.
+  const [sample, stats, topCities] = await Promise.all([
+    query(
+      `select c.id, c.name, c.city, c.state, c.country, c.total_spent::float,
+              c.last_order_date,
+              (select count(*) from orders o where o.customer_id=c.id)::int order_count
+       from customers c where ${where} order by c.total_spent desc limit 10`,
+      params,
+    ),
+    query<{
+      n: number; avg_spent: number; max_spent: number; avg_days_dormant: number | null; never_ordered: number;
+    }>(
+      `select count(*)::int n,
+              coalesce(round(avg(c.total_spent)),0)::int avg_spent,
+              coalesce(round(max(c.total_spent)),0)::int max_spent,
+              -- average dormancy among those who HAVE ordered, so never-ordered
+              -- customers don't blow the number up to six digits
+              round(avg(extract(epoch from (now()-c.last_order_date))/86400)
+                    filter (where c.last_order_date is not null))::int avg_days_dormant,
+              count(*) filter (where c.last_order_date is null)::int never_ordered
+       from customers c where ${where}`,
+      params,
+    ),
+    query<{ city: string; n: number }>(
+      `select c.city, count(*)::int n from customers c where ${where}
+       group by c.city order by n desc limit 3`,
+      params,
+    ),
+    // Remember this audience so a follow-up propose_campaign reuses it exactly.
+    sessionId
+      ? query("update chat_sessions set last_filter=$2 where id=$1", [
+          sessionId,
+          JSON.stringify(args.filter),
+        ])
+      : Promise.resolve(),
+  ]);
   const s = stats.rows[0];
   return {
     forModel: {
@@ -276,6 +302,43 @@ export async function execProposeCampaign(
   },
   sessionId?: number,
 ): Promise<ToolOutput> {
+  // GUARD: a discount offer is unredeemable without a coupon code in the
+  // copy. If the message promises a discount but carries no valid code,
+  // reject the proposal and steer the model to the coupon picker. Enforced
+  // here because prompt instructions alone are not reliably followed.
+  const mentionsDiscount =
+    /\d+\s*%|percent\s*off|%\s*off|discount|₹\s*\d+\s*off|flat\s*₹|cashback|off\s+on\s+your|off\s+your/i.test(
+      args.message,
+    );
+  const coupons = await listCoupons();
+  const usedCoupon = coupons.find((c) => args.message.toUpperCase().includes(c.code)) ?? null;
+  if (mentionsDiscount) {
+    if (!usedCoupon) {
+      return {
+        forModel: {
+          error:
+            "REJECTED: the message offers a discount but contains no coupon code, so customers cannot redeem it. Call pick_coupon now (the marketer will choose or create a code), then re-propose with the chosen code written into the message, e.g. 'Use code COMEBACK20 at checkout.' Do not re-propose without a code.",
+          available_codes: coupons.map((c) => c.code),
+        },
+        artifact: null,
+      };
+    }
+    // Consistency: if the copy states a % and the code is a percent coupon,
+    // they must agree — "20% off, use code VIP25" would mislead customers.
+    const pct = args.message.match(/(\d+(?:\.\d+)?)\s*%/);
+    if (pct && usedCoupon.kind === "percent" && Number(pct[1]) !== Number(usedCoupon.value)) {
+      return {
+        forModel: {
+          error: `REJECTED: the message promises ${pct[1]}% off but ${usedCoupon.code} is a ${usedCoupon.value}% coupon. Either use a coupon whose value matches the stated discount, or call pick_coupon to let the marketer choose/create one.`,
+          available_codes: coupons.map(
+            (c) => `${c.code} (${c.kind === "percent" ? `${c.value}%` : `₹${c.value}`})`,
+          ),
+        },
+        artifact: null,
+      };
+    }
+  }
+
   // Prefer the audience the user already saw: reuse the session's last
   // resolved filter unless the model is defining a brand-new audience.
   let filter = args.filter;
@@ -297,6 +360,48 @@ export async function execProposeCampaign(
     `select count(*)::int n from customers c where ${where}`,
     params,
   );
+
+  // GUARD: never draft a campaign nobody will receive. Stop the flow and
+  // make the model help the marketer broaden the audience instead.
+  if (count.rows[0].n === 0) {
+    return {
+      forModel: {
+        error:
+          "REJECTED: this audience matches 0 customers, so there is nothing to send. Do NOT draft a campaign, pick coupons, or show any cards. Tell the marketer the audience is empty and suggest 1-2 concrete ways to broaden it (e.g. lower the spend threshold, widen the dormancy window).",
+      },
+      artifact: null,
+    };
+  }
+
+  // Persist this proposal as a DRAFT immediately so nothing is lost if the
+  // marketer moves on. If this chat already has an unlaunched draft, the
+  // upsert UPDATES it (editing the campaign mid-conversation, not duplicating).
+  let campaignId: number | null = null;
+  if (sessionId) {
+    try {
+      const sess = await query<{ draft_campaign_id: number | null }>(
+        "select draft_campaign_id from chat_sessions where id=$1",
+        [sessionId],
+      );
+      campaignId = await upsertDraft({
+        name: args.segment_name,
+        segment_name: args.segment_name,
+        filter,
+        channel: args.channel,
+        message: args.message,
+        draftId: sess.rows[0]?.draft_campaign_id ?? null,
+      });
+      await query("update chat_sessions set draft_campaign_id=$2 where id=$1", [
+        sessionId,
+        campaignId,
+      ]);
+    } catch {
+      // A draft-save failure must never break the proposal itself; the card
+      // can still approve/launch directly. campaignId simply stays null.
+      campaignId = null;
+    }
+  }
+
   const proposal = {
     segment_name: args.segment_name,
     filter,
@@ -305,10 +410,38 @@ export async function execProposeCampaign(
     message: args.message,
     audience_count: count.rows[0].n,
     projected_delivered: Math.round(count.rows[0].n * DELIVERY_RATE),
+    campaign_id: campaignId, // set ⇒ already saved as a draft
+    // Coupon context for the card: which code the copy uses, and the full
+    // list so the marketer can swap it from a dropdown without re-asking.
+    coupon_code: usedCoupon?.code ?? null,
+    coupons,
   };
   return {
-    forModel: { audience_count: count.rows[0].n },
+    forModel: { audience_count: count.rows[0].n, saved_as_draft: campaignId != null },
     artifact: { type: "proposal", proposal },
+  };
+}
+
+// Show the interactive coupon picker card. The marketer's selection (or a
+// freshly added code) comes back as their next user message.
+async function execPickCoupon(args: { reason?: string }): Promise<ToolOutput> {
+  const coupons = await listCoupons();
+  return {
+    forModel: {
+      shown: true,
+      available_codes: coupons.map((c) => ({
+        code: c.code,
+        discount: c.kind === "percent" ? `${c.value}%` : `₹${c.value}`,
+        note: c.description,
+      })),
+      note:
+        "The coupon picker card is now visible to the marketer. The card already lists every code — do NOT repeat or enumerate the codes in your text; just ask them to pick one and WAIT. Their choice arrives in their next message. Never call pick_coupon again after they have chosen.",
+    },
+    artifact: {
+      type: "coupon_picker",
+      reason: args.reason ?? "Pick a coupon for this offer",
+      coupons,
+    },
   };
 }
 
@@ -324,6 +457,7 @@ export async function runChatTool(
       case "get_sales": return await execGetSales(args as { period: string });
       case "get_analytics": return await execGetAnalytics(args as { scope: string; campaign_id?: number });
       case "propose_campaign": return await execProposeCampaign(args as never, sessionId);
+      case "pick_coupon": return await execPickCoupon(args as { reason?: string });
       default: return { forModel: { error: `unknown tool ${name}` }, artifact: null };
     }
   } catch (e) {

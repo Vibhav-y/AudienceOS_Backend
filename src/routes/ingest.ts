@@ -21,6 +21,7 @@ const customerSchema = z.object({
   age: z.number().int().min(13).max(120),
   city: z.string().trim().min(1),
   state: z.string().trim().min(1).optional(),
+  country: z.string().trim().min(1).optional(),
   address: z.string().trim().min(1).optional(),
 });
 
@@ -72,15 +73,16 @@ ingestRoute.post("/customers", async (c) => {
   const params: unknown[] = [];
   for (const r of rows) {
     const b = params.length;
-    vals.push(`($${b + 1},$${b + 2},$${b + 3},$${b + 4},$${b + 5},$${b + 6},$${b + 7})`);
-    params.push(r.name, r.email.toLowerCase(), r.phone, r.age, r.city, r.state ?? null, r.address ?? null);
+    vals.push(`($${b + 1},$${b + 2},$${b + 3},$${b + 4},$${b + 5},$${b + 6},$${b + 7},$${b + 8})`);
+    params.push(r.name, r.email.toLowerCase(), r.phone, r.age, r.city, r.state ?? null, r.country ?? null, r.address ?? null);
   }
   const res = await pool.query<{ inserted: boolean }>(
-    `insert into customers (name,email,phone,age,city,state,address)
+    `insert into customers (name,email,phone,age,city,state,country,address)
      values ${vals.join(",")}
      on conflict (email) do update set
        name=excluded.name, phone=excluded.phone, age=excluded.age,
-       city=excluded.city, state=excluded.state, address=excluded.address
+       city=excluded.city, state=excluded.state, country=excluded.country,
+       address=excluded.address
      returning (xmax = 0) as inserted`,
     params,
   );

@@ -157,6 +157,11 @@ create table if not exists chat_sessions (
   updated_at  timestamptz not null default now()
 );
 alter table chat_sessions add column if not exists last_filter jsonb;
+-- The draft campaign currently being shaped in this chat. A new proposal
+-- UPDATES this draft (so editing a campaign mid-conversation doesn't spawn
+-- duplicates); it's cleared once the draft is launched.
+alter table chat_sessions add column if not exists draft_campaign_id bigint
+  references campaigns(id) on delete set null;
 
 -- One row per turn. `role` is user|assistant. `content` is the display text.
 -- `data` holds structured UI artifacts the assistant produced this turn
@@ -189,3 +194,29 @@ language sql immutable as $$
     when 'converted' then 7
     else -1 end
 $$;
+
+-- ─── app settings ───────────────────────────────────────────────────
+-- Single-row table holding the marketer-configurable thresholds that
+-- define audience segments in plain language. The agent reads these so
+-- "dormant", "high-value", and "loyal" mean the marketer's numbers, not
+-- hardcoded guesses. id is pinned to 1 so there is always exactly one row.
+create table if not exists app_settings (
+  id                bigint primary key default 1,
+  dormant_days      int     not null default 90,
+  high_value_spend  numeric(12,2) not null default 20000,
+  loyal_order_count int     not null default 5,
+  updated_at        timestamptz not null default now(),
+  constraint app_settings_singleton check (id = 1)
+);
+insert into app_settings (id) values (1) on conflict (id) do nothing;
+
+-- Coupon codes the marketer maintains; the chat agent may only offer these.
+-- (Also auto-created lazily by src/coupons/store.ts for existing deployments.)
+create table if not exists coupons (
+  id serial primary key,
+  code text not null unique,
+  kind text not null default 'percent' check (kind in ('percent','flat')),
+  value numeric not null check (value > 0),
+  description text,
+  created_at timestamptz not null default now()
+);

@@ -60,7 +60,11 @@ export async function runAgent(goal: string): Promise<AgentRun> {
       messages,
       tools: toolDefs,
       tool_choice: "auto",
-      temperature: 0.4,
+      // GPT-5-family (reasoning) models reject temperature; only send it to
+      // older models so OPENAI_MODEL can be swapped freely.
+      ...(MODEL.startsWith("gpt-5") || MODEL.startsWith("o")
+        ? {}
+        : { temperature: 0.4 }),
     });
 
     const msg = res.choices[0].message;

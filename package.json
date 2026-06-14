@@ -8,7 +8,10 @@
     "build": "tsc",
     "start": "node dist/index.js",
     "db:schema": "tsx --env-file=.env src/db/run-schema.ts",
-    "db:seed": "tsx --env-file=.env src/db/seed.ts"
+    "db:seed": "tsx --env-file=.env src/db/seed.ts",
+    "db:seed-coupons": "tsx --env-file=.env src/db/seed-coupons.ts",
+    "test:smoke": "tsx src/test/smoke.ts",
+    "test": "node --import tsx --env-file=.env --test src/segments/compile.test.ts src/campaigns/receipt.test.ts"
   },
   "dependencies": {
     "@hono/node-server": "^1.13.7",

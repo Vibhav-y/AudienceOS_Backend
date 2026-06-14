@@ -40,13 +40,16 @@ export interface Overview {
 }
 
 export async function getOverview(): Promise<Overview> {
-  const base = await query<{ customers: number; orders: number; campaigns: number }>(
+  // All of these reads are independent, so they run in parallel — the
+  // dashboard polls this endpoint every few seconds, and sequential
+  // round-trips to a pooled remote DB were the dominant cost here.
+  const baseQ = query<{ customers: number; orders: number; campaigns: number }>(
     `select (select count(*) from customers)::int customers,
             (select count(*) from orders)::int orders,
             (select count(*) from campaigns)::int campaigns`,
   );
 
-  const f = await query<{
+  const fQ = query<{
     sent: number; delivered: number; opened: number;
     clicked: number; converted: number; failed: number;
   }>(
@@ -59,14 +62,13 @@ export async function getOverview(): Promise<Overview> {
        count(*) filter (where status = 'failed')::int failed
      from communications`,
   );
-  const r = f.rows[0] ?? { sent: 0, delivered: 0, opened: 0, clicked: 0, converted: 0, failed: 0 };
 
-  const rev = await query<{ orders: number; revenue: number }>(
+  const revQ = query<{ orders: number; revenue: number }>(
     `select count(*)::int orders, coalesce(round(sum(amount)),0)::int revenue
      from orders where attributed_communication_id is not null`,
   );
 
-  const byChannel = await query(
+  const byChannelQ = query(
     `select c.channel,
             count(distinct c.id) filter (where comm_status_rank(c.status) >= 1)::int sent,
             count(distinct c.id) filter (where comm_status_rank(c.status) >= 3)::int delivered,
@@ -77,7 +79,7 @@ export async function getOverview(): Promise<Overview> {
      group by c.channel order by sent desc`,
   );
 
-  const recent = await query(
+  const recentQ = query(
     `select cm.id, cm.name, cm.channel, cm.status, coalesce(s.audience_count,0)::int audience_count,
             count(distinct co.id) filter (where comm_status_rank(co.status) >= 1)::int sent,
             count(distinct co.id) filter (where comm_status_rank(co.status) >= 3)::int delivered,
@@ -91,7 +93,7 @@ export async function getOverview(): Promise<Overview> {
      order by cm.created_at desc limit 8`,
   );
 
-  const anomalies = await query<{ events: number; duplicates: number; out_of_order: number }>(
+  const anomaliesQ = query<{ events: number; duplicates: number; out_of_order: number }>(
     `select (select count(*) from communication_events)::int events,
             coalesce(sum(duplicates),0)::int duplicates,
             coalesce(sum(out_of_order),0)::int out_of_order
@@ -100,16 +102,23 @@ export async function getOverview(): Promise<Overview> {
 
   // Channel-service health (queue depth, DLQ). Best-effort with a short
   // timeout — the dashboard must not hang if the channel service is down.
-  let channel = { up: false, queueDepth: 0, deadLetters: 0 };
-  try {
-    const res = await fetch(`${CHANNEL_URL}/health`, { signal: AbortSignal.timeout(1500) });
-    if (res.ok) {
-      const h = (await res.json()) as { queueDepth?: number; deadLetters?: number };
-      channel = { up: true, queueDepth: h.queueDepth ?? 0, deadLetters: h.deadLetters ?? 0 };
+  const channelQ = (async () => {
+    try {
+      const res = await fetch(`${CHANNEL_URL}/health`, { signal: AbortSignal.timeout(1500) });
+      if (res.ok) {
+        const h = (await res.json()) as { queueDepth?: number; deadLetters?: number };
+        return { up: true, queueDepth: h.queueDepth ?? 0, deadLetters: h.deadLetters ?? 0 };
+      }
+    } catch {
+      // fall through
     }
-  } catch {
-    // leave channel.up = false
-  }
+    return { up: false, queueDepth: 0, deadLetters: 0 };
+  })();
+
+  const [base, f, rev, byChannel, recent, anomalies, channel] = await Promise.all([
+    baseQ, fQ, revQ, byChannelQ, recentQ, anomaliesQ, channelQ,
+  ]);
+  const r = f.rows[0] ?? { sent: 0, delivered: 0, opened: 0, clicked: 0, converted: 0, failed: 0 };
 
   return {
     pipeline: {
